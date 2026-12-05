@@ -1,0 +1,36 @@
+name: Build edk2-macos.fd (VIRTIO_GPU_ENABLE=FALSE)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Install Dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq iasl gcc g++ uuid-dev nasm python3
+
+      - name: Build edk2-macos.fd
+        run: |
+          chmod +x ./build.sh
+          EDK2_TARGET=RELEASE ./build.sh -D PCI_CAM_MODE=FALSE -D VIRTIO_GPU_ENABLE=FALSE
+          cp -v edk2-gunyah.fd edk2-macos.fd
+          cp -v edk2-gunyah.vars.fd edk2-macos.vars.fd
+          sha256sum edk2-macos.fd edk2-macos.vars.fd > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload edk2-macos.fd
+        uses: actions/upload-artifact@v4
+        with:
+          name: edk2-macos-fd
+          path: |
+            edk2-macos.fd
+            edk2-macos.vars.fd
+            SHA256SUMS.txt
