@@ -1,6 +1,8 @@
 name: Build edk2-macos.fd (VIRTIO_GPU_ENABLE=FALSE)
 
 on:
+  push:
+    branches: [ macOS ]
   workflow_dispatch:
 
 jobs:
