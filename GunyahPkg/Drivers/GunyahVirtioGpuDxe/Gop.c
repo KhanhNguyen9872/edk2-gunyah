@@ -119,12 +119,14 @@ ReleaseGopResources (
     VgpuGop->NumberOfPages,        // NumberOfPages
     VgpuGop->BackingStore,         // HostAddress
     VgpuGop->BackingStoreMap,      // Mapping
-    VgpuGop->BackingStoreReserved  // Reserved
+    VgpuGop->BackingStoreReserved, // Reserved
+    VgpuGop->BackingStoreIsBar     // IsBar
     );
   VgpuGop->BackingStore         = NULL;
   VgpuGop->NumberOfPages        = 0;
   VgpuGop->BackingStoreMap      = NULL;
   VgpuGop->BackingStoreReserved = FALSE;
+  VgpuGop->BackingStoreIsBar    = FALSE;
   if (DisableHead) {
     VgpuGop->GopMode.FrameBufferBase = 0;
     VgpuGop->GopMode.FrameBufferSize = 0;
@@ -364,6 +366,7 @@ GopSetMode (
   EFI_PHYSICAL_ADDRESS                  NewBackingStoreDeviceAddress;
   VOID                                  *NewBackingStoreMap;
   BOOLEAN                               NewBackingStoreReserved;
+  BOOLEAN                               NewBackingStoreIsBar;
   UINTN                                 SizeOfInfo;
   EFI_GRAPHICS_OUTPUT_MODE_INFORMATION  *GopModeInfo;
 
@@ -429,7 +432,8 @@ GopSetMode (
                        &NewBackingStore,              // HostAddress
                        &NewBackingStoreDeviceAddress, // DeviceAddress
                        &NewBackingStoreMap,           // Mapping
-                       &NewBackingStoreReserved       // Reserved
+                       &NewBackingStoreReserved,      // Reserved
+                       &NewBackingStoreIsBar          // IsBar
                        );
   if (EFI_ERROR (Status)) {
     goto DestroyHostResource;
@@ -521,6 +525,7 @@ GopSetMode (
   VgpuGop->NumberOfPages        = NewNumberOfPages;
   VgpuGop->BackingStoreMap      = NewBackingStoreMap;
   VgpuGop->BackingStoreReserved = NewBackingStoreReserved;
+  VgpuGop->BackingStoreIsBar    = NewBackingStoreIsBar;
 
   //
   // Populate Mode and ModeInfo (mutable fields only).
@@ -552,7 +557,8 @@ UnmapAndFreeBackingStore:
     NewNumberOfPages,        // NumberOfPages
     NewBackingStore,         // HostAddress
     NewBackingStoreMap,      // Mapping
-    NewBackingStoreReserved  // Reserved
+    NewBackingStoreReserved, // Reserved
+    NewBackingStoreIsBar     // IsBar
     );
 
 DestroyHostResource:

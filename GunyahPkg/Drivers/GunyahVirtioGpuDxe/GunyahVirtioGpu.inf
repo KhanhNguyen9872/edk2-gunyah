@@ -34,14 +34,17 @@
   CacheMaintenanceLib
   DebugLib
   DevicePathLib
+  DxeServicesTableLib
   MemoryAllocationLib
   PrintLib
+  SerialPortLib
   UefiBootServicesTableLib
   UefiDriverEntryPoint
   UefiLib
   VirtioLib
 
 [Protocols]
+  gEfiCpuArchProtocolGuid        ## CONSUMES
   gEfiDevicePathProtocolGuid     ## TO_START ## BY_START
   gEfiGraphicsOutputProtocolGuid ## BY_START
   gEfiPciIoProtocolGuid          ## TO_START

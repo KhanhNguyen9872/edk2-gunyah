@@ -9,12 +9,17 @@
 
 **/
 
+#include <PiDxe.h>
+#include <IndustryStandard/Acpi.h>
 #include <Library/DevicePathLib.h>
+#include <Library/DxeServicesTableLib.h>
 #include <Library/MemoryAllocationLib.h>
 #include <Library/PrintLib.h>
+#include <Library/SerialPortLib.h>
 #include <Library/UefiBootServicesTableLib.h>
 #include <Library/UefiLib.h>
 #include <Protocol/ComponentName2.h>
+#include <Protocol/Cpu.h>
 #include <Protocol/DevicePath.h>
 #include <Protocol/DriverBinding.h>
 #include <Protocol/PciIo.h>
@@ -277,6 +282,179 @@ FormatVgpuDevName (
     (UINT32)Function
     );
   return EFI_SUCCESS;
+}
+
+/**
+  Discover optional RAM-backed linear framebuffer PCI BAR (BAR 4) on the
+  underlying Virtio GPU PCI device and map it Write-Through / Execute-Never.
+**/
+STATIC
+VOID
+DiscoverBarFb (
+  IN OUT VGPU_DEV                  *VgpuDev,
+  IN     EFI_HANDLE                ControllerHandle,
+  IN     EFI_HANDLE                AgentHandle,
+  IN     EFI_DEVICE_PATH_PROTOCOL  *DevicePath
+  )
+{
+  EFI_STATUS                         Status;
+  EFI_STATUS                         GetBarStatus;
+  EFI_STATUS                         DsStatus;
+  EFI_STATUS                         CpuStatus;
+  EFI_HANDLE                         PciIoHandle;
+  EFI_PCI_IO_PROTOCOL                *PciIo;
+  EFI_ACPI_ADDRESS_SPACE_DESCRIPTOR  *BarDesc;
+  EFI_CPU_ARCH_PROTOCOL              *CpuArch;
+  EFI_PHYSICAL_ADDRESS               BarBase;
+  UINT64                             BarSize;
+  EFI_PHYSICAL_ADDRESS               AlignedBase;
+  UINT64                             AlignedSize;
+  UINT32                             BarRaw[2];
+  UINT32                             BarMask[2];
+  UINT32                             AllOnes[2];
+  CHAR8                              LogBuf[160];
+  UINTN                              LogLen;
+
+  VgpuDev->BarFbBase = 0;
+  VgpuDev->BarFbSize = 0;
+  BarBase            = 0;
+  BarSize            = 0;
+  GetBarStatus       = EFI_NOT_FOUND;
+  DsStatus           = EFI_NOT_READY;
+  CpuStatus          = EFI_NOT_READY;
+
+  Status = gBS->LocateDevicePath (
+                  &gEfiPciIoProtocolGuid,
+                  &DevicePath,
+                  &PciIoHandle
+                  );
+  if (EFI_ERROR (Status)) {
+    LogLen = AsciiSPrint (LogBuf, sizeof (LogBuf), "VGPU-BAR4: LocateDevicePath=%r\r\n", Status);
+    SerialPortWrite ((UINT8 *)LogBuf, LogLen);
+    return;
+  }
+
+  Status = gBS->OpenProtocol (
+                  PciIoHandle,
+                  &gEfiPciIoProtocolGuid,
+                  (VOID **)&PciIo,
+                  AgentHandle,
+                  ControllerHandle,
+                  EFI_OPEN_PROTOCOL_GET_PROTOCOL
+                  );
+  if (EFI_ERROR (Status) || (PciIo == NULL)) {
+    LogLen = AsciiSPrint (LogBuf, sizeof (LogBuf), "VGPU-BAR4: OpenProtocol=%r\r\n", Status);
+    SerialPortWrite ((UINT8 *)LogBuf, LogLen);
+    return;
+  }
+
+  BarDesc      = NULL;
+  GetBarStatus = PciIo->GetBarAttributes (PciIo, 4, NULL, (VOID **)&BarDesc);
+  if (!EFI_ERROR (GetBarStatus) && (BarDesc != NULL)) {
+    if ((BarDesc->Desc == ACPI_ADDRESS_SPACE_DESCRIPTOR) &&
+        (BarDesc->ResType == ACPI_ADDRESS_SPACE_TYPE_MEM) &&
+        (BarDesc->AddrRangeMin != 0) &&
+        (BarDesc->AddrLen >= 0x400000))
+    {
+      BarBase = BarDesc->AddrRangeMin;
+      BarSize = BarDesc->AddrLen;
+    }
+
+    FreePool (BarDesc);
+  }
+
+  //
+  // Fallback: when PcdPciDisableBusEnumeration is TRUE, PciIo->GetBarAttributes
+  // may not populate BAR 4; read BAR 4 (offset 0x20/0x24) directly from PCI
+  // config space and probe its size mask.
+  //
+  if (BarBase == 0) {
+    BarRaw[0] = 0;
+    BarRaw[1] = 0;
+    Status    = PciIo->Pci.Read (PciIo, EfiPciIoWidthUint32, 0x20, 2, BarRaw);
+    if (!EFI_ERROR (Status) && ((BarRaw[0] & 0x07) == 0x04)) {
+      UINT64  RawBase;
+
+      RawBase = ((UINT64)BarRaw[1] << 32) | ((UINT64)(BarRaw[0] & ~0xFU));
+      if (RawBase != 0) {
+        AllOnes[0] = 0xFFFFFFFFU;
+        AllOnes[1] = 0xFFFFFFFFU;
+        BarMask[0] = 0;
+        BarMask[1] = 0;
+        PciIo->Pci.Write (PciIo, EfiPciIoWidthUint32, 0x20, 2, AllOnes);
+        PciIo->Pci.Read (PciIo, EfiPciIoWidthUint32, 0x20, 2, BarMask);
+        PciIo->Pci.Write (PciIo, EfiPciIoWidthUint32, 0x20, 2, BarRaw);
+        {
+          UINT64  Mask64;
+
+          Mask64 = ((UINT64)BarMask[1] << 32) | ((UINT64)(BarMask[0] & ~0xFU));
+          if (Mask64 != 0) {
+            BarBase = RawBase;
+            BarSize = (~Mask64) + 1;
+          }
+        }
+      }
+    }
+  }
+
+  if ((BarBase != 0) && (BarSize >= 0x400000)) {
+    AlignedBase = BarBase & ~((EFI_PHYSICAL_ADDRESS)EFI_PAGE_SIZE - 1);
+    AlignedSize = ALIGN_VALUE (BarBase + BarSize, EFI_PAGE_SIZE) - AlignedBase;
+
+    DsStatus = gDS->SetMemorySpaceAttributes (
+                      AlignedBase,
+                      AlignedSize,
+                      EFI_MEMORY_WT | EFI_MEMORY_XP
+                      );
+    if (EFI_ERROR (DsStatus)) {
+      DsStatus = gDS->SetMemorySpaceAttributes (
+                        AlignedBase,
+                        AlignedSize,
+                        EFI_MEMORY_WC | EFI_MEMORY_XP
+                        );
+    }
+
+    CpuArch   = NULL;
+    CpuStatus = gBS->LocateProtocol (
+                       &gEfiCpuArchProtocolGuid,
+                       NULL,
+                       (VOID **)&CpuArch
+                       );
+    if (!EFI_ERROR (CpuStatus) && (CpuArch != NULL)) {
+      CpuStatus = CpuArch->SetMemoryAttributes (
+                             CpuArch,
+                             AlignedBase,
+                             AlignedSize,
+                             EFI_MEMORY_WT | EFI_MEMORY_XP
+                             );
+      if (EFI_ERROR (CpuStatus)) {
+        CpuStatus = CpuArch->SetMemoryAttributes (
+                               CpuArch,
+                               AlignedBase,
+                               AlignedSize,
+                               EFI_MEMORY_WC | EFI_MEMORY_XP
+                               );
+      }
+    }
+
+    if (!EFI_ERROR (DsStatus) || !EFI_ERROR (CpuStatus)) {
+      VgpuDev->BarFbBase = BarBase;
+      VgpuDev->BarFbSize = BarSize;
+    }
+  }
+
+  LogLen = AsciiSPrint (
+             LogBuf,
+             sizeof (LogBuf),
+             "VGPU-BAR4: getbar=%r base=0x%lx size=0x%lx ds=%r cpu=%r active=%d\r\n",
+             GetBarStatus,
+             BarBase,
+             BarSize,
+             DsStatus,
+             CpuStatus,
+             (VgpuDev->BarFbBase != 0) ? 1 : 0
+             );
+  SerialPortWrite ((UINT8 *)LogBuf, LogLen);
 }
 
 /**
@@ -779,6 +957,13 @@ VirtioGpuDriverBindingStart (
     if (EFI_ERROR (Status)) {
       goto FreeVgpuDev;
     }
+
+    DiscoverBarFb (
+      VgpuDev,
+      ControllerHandle,
+      This->DriverBindingHandle,
+      DevicePath
+      );
 
     Status = VirtioGpuInit (VgpuDev);
     if (EFI_ERROR (Status)) {

@@ -77,6 +77,15 @@ typedef struct {
   UINT64                      FenceId;
 
   //
+  // Optional RAM-backed PCI Memory BAR (BAR 4) for linear UEFI GOP framebuffer.
+  // When non-zero, GOP places its backing store inside this PCI BAR so OS
+  // display stacks (e.g. Windows dxgkrnl DpiFdoDetectPostDevice) recognize the
+  // virtio-gpu PCI device as the UEFI POST display adapter.
+  //
+  EFI_PHYSICAL_ADDRESS        BarFbBase;
+  UINT64                      BarFbSize;
+
+  //
   // The Child field references the GOP wrapper structure. If this pointer is
   // NULL, then the hybrid driver has bound (i.e., started) the
   // VIRTIO_DEVICE_PROTOCOL controller without producing the child GOP
@@ -162,6 +171,7 @@ struct VGPU_GOP_STRUCT {
   //
   VOID                                    *BackingStoreMap;
   BOOLEAN                                 BackingStoreReserved;
+  BOOLEAN                                 BackingStoreIsBar;
 
   //
   // native display resolution
@@ -244,7 +254,8 @@ VirtioGpuAllocateZeroAndMapBackingStore (
   OUT VOID                  **HostAddress,
   OUT EFI_PHYSICAL_ADDRESS  *DeviceAddress,
   OUT VOID                  **Mapping,
-  OUT BOOLEAN               *Reserved
+  OUT BOOLEAN               *Reserved,
+  OUT BOOLEAN               *IsBar
   );
 
 /**
@@ -275,7 +286,8 @@ VirtioGpuUnmapAndFreeBackingStore (
   IN UINTN     NumberOfPages,
   IN VOID      *HostAddress,
   IN VOID      *Mapping,
-  IN BOOLEAN   Reserved
+  IN BOOLEAN   Reserved,
+  IN BOOLEAN   IsBar
   );
 
 /**

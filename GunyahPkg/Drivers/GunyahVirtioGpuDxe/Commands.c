@@ -255,18 +255,39 @@ VirtioGpuAllocateZeroAndMapBackingStore (
   OUT VOID                  **HostAddress,
   OUT EFI_PHYSICAL_ADDRESS  *DeviceAddress,
   OUT VOID                  **Mapping,
-  OUT BOOLEAN               *Reserved
+  OUT BOOLEAN               *Reserved,
+  OUT BOOLEAN               *IsBar
   )
 {
   EFI_STATUS            Status;
   EFI_PHYSICAL_ADDRESS  PhysAddr;
   VOID                  *NewHostAddress;
   BOOLEAN               UseReserved;
+  UINTN                 NumBytes;
+
+  NumBytes = EFI_PAGES_TO_SIZE (NumberOfPages);
 
   //
-  // Allocate as EfiReservedMemoryType so the backing store stays intact after
-  // ExitBootServices() and can be exposed as a linear GOP framebuffer for OS
-  // boot animation, WinRE, and early display drivers before virtio-gpu loads.
+  // Prefer the device's RAM-backed PCI framebuffer BAR (BAR 4) when present
+  // and large enough. Keeping the GOP framebuffer inside a PCI BAR lets OS
+  // display stacks (e.g. Windows dxgkrnl DpiFdoDetectPostDevice) match the
+  // boot framebuffer to this PCI device even with PCI SubClass 0x80.
+  //
+  if ((VgpuDev->BarFbBase != 0) && (NumBytes <= VgpuDev->BarFbSize)) {
+    NewHostAddress = (VOID *)(UINTN)VgpuDev->BarFbBase;
+    ZeroMem (NewHostAddress, NumBytes);
+    *HostAddress   = NewHostAddress;
+    *DeviceAddress = VgpuDev->BarFbBase;
+    *Mapping       = NULL;
+    *Reserved      = TRUE;
+    *IsBar         = TRUE;
+    return EFI_SUCCESS;
+  }
+
+  //
+  // Fallback: allocate as EfiReservedMemoryType so the backing store stays
+  // intact after ExitBootServices() and can still be exposed as a linear GOP
+  // framebuffer for early boot / WinRE.
   //
   PhysAddr    = 0;
   UseReserved = FALSE;
@@ -278,12 +299,12 @@ VirtioGpuAllocateZeroAndMapBackingStore (
                        );
   if (!EFI_ERROR (Status)) {
     NewHostAddress = (VOID *)(UINTN)PhysAddr;
-    ZeroMem (NewHostAddress, EFI_PAGES_TO_SIZE (NumberOfPages));
+    ZeroMem (NewHostAddress, NumBytes);
     Status = VirtioMapAllBytesInSharedBuffer (
                VgpuDev->VirtIo,                      // VirtIo
                VirtioOperationBusMasterCommonBuffer, // Operation
                NewHostAddress,                       // HostAddress
-               EFI_PAGES_TO_SIZE (NumberOfPages),    // NumberOfBytes
+               NumBytes,                             // NumberOfBytes
                DeviceAddress,                        // DeviceAddress
                Mapping                               // Mapping
                );
@@ -304,13 +325,13 @@ VirtioGpuAllocateZeroAndMapBackingStore (
       return Status;
     }
 
-    ZeroMem (NewHostAddress, EFI_PAGES_TO_SIZE (NumberOfPages));
+    ZeroMem (NewHostAddress, NumBytes);
 
     Status = VirtioMapAllBytesInSharedBuffer (
                VgpuDev->VirtIo,                      // VirtIo
                VirtioOperationBusMasterCommonBuffer, // Operation
                NewHostAddress,                       // HostAddress
-               EFI_PAGES_TO_SIZE (NumberOfPages),    // NumberOfBytes
+               NumBytes,                             // NumberOfBytes
                DeviceAddress,                        // DeviceAddress
                Mapping                               // Mapping
                );
@@ -321,6 +342,7 @@ VirtioGpuAllocateZeroAndMapBackingStore (
 
   *HostAddress = NewHostAddress;
   *Reserved    = UseReserved;
+  *IsBar       = FALSE;
   return EFI_SUCCESS;
 
 FreeSharedPages:
@@ -360,9 +382,14 @@ VirtioGpuUnmapAndFreeBackingStore (
   IN UINTN     NumberOfPages,
   IN VOID      *HostAddress,
   IN VOID      *Mapping,
-  IN BOOLEAN   Reserved
+  IN BOOLEAN   Reserved,
+  IN BOOLEAN   IsBar
   )
 {
+  if (IsBar) {
+    return;
+  }
+
   VgpuDev->VirtIo->UnmapSharedBuffer (
                      VgpuDev->VirtIo,
                      Mapping

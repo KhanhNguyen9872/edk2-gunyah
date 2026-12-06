@@ -57,7 +57,7 @@ MapGcdMmioSpace (
                   EfiGcdMemoryTypeMemoryMappedIo,
                   Base,
                   Size,
-                  EFI_MEMORY_UC
+                  EFI_MEMORY_UC | EFI_MEMORY_WC | EFI_MEMORY_WT | EFI_MEMORY_XP
                   );
   if (EFI_ERROR (Status)) {
     DEBUG ((
