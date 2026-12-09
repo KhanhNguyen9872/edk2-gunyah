@@ -283,7 +283,7 @@ BuildCpuScopeAml (
   if (!EFI_ERROR (Status)) Status = AmlAppendNullGasReg (&CpcItems);                   // 9: MaximumPerformanceRegister
   if (!EFI_ERROR (Status)) Status = AmlAppendNullGasReg (&CpcItems);                   // 10: PerformanceReductionToleranceRegister
   if (!EFI_ERROR (Status)) Status = AmlAppendNullGasReg (&CpcItems);                   // 11: TimeWindowRegister
-  if (!EFI_ERROR (Status)) Status = AmlAppendInteger (&CpcItems, 0);                   // 12: CounterWraparoundTime
+  if (!EFI_ERROR (Status)) Status = AmlAppendNullGasReg (&CpcItems);                   // 12: CounterWraparoundTime (Windows fxppm AcpiEval_CPC requires Register descriptor)
   if (!EFI_ERROR (Status)) Status = AmlAppendGasReg (&CpcItems, 64, 4, Info->MmioBase + VCPUFREQ_REF_COUNTER_OFF);   // 13: ReferencePerformanceCounterRegister
   if (!EFI_ERROR (Status)) Status = AmlAppendGasReg (&CpcItems, 64, 4, Info->MmioBase + VCPUFREQ_DELIV_COUNTER_OFF); // 14: DeliveredPerformanceCounterRegister
   if (!EFI_ERROR (Status)) Status = AmlAppendGasReg (&CpcItems, 32, 3, Info->MmioBase + VCPUFREQ_PERF_LIMITED_OFF);  // 15: PerformanceLimitedRegister
