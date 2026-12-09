@@ -26,8 +26,8 @@
 #define MAX_PPTT_CLUSTERS  16
 #define CLUSTER_UNASSIGNED 0xFFFFFFFFU
 
-#define PPTT_OEM_ID        "LENOVO"
-#define PPTT_OEM_TABLE_ID  "TP-N42  "
+#define PPTT_OEM_ID        "DROIDV"
+#define PPTT_OEM_TABLE_ID  "GUNYAH  "
 #define PPTT_OEM_REVISION  0x00001320U
 
 // Match ARM_CORE_AFF3 from ArmLib / ArmGicCParser.c (bits [39:32]).
