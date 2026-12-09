@@ -9,7 +9,10 @@
 
 **/
 
+#include <IndustryStandard/Acpi.h>
+#include <Library/BaseLib.h>
 #include <Library/DevicePathLib.h>
+#include <Library/DxeServicesTableLib.h>
 #include <Library/MemoryAllocationLib.h>
 #include <Library/PrintLib.h>
 #include <Library/UefiBootServicesTableLib.h>
@@ -17,6 +20,7 @@
 #include <Protocol/ComponentName2.h>
 #include <Protocol/DevicePath.h>
 #include <Protocol/DriverBinding.h>
+#include <Protocol/FdtClient.h>
 #include <Protocol/PciIo.h>
 
 #include "VirtioGpu.h"
@@ -315,6 +319,115 @@ FormatVgpuDevName (
   @return                       Error codes from underlying functions.
 **/
 STATIC
+VOID
+ProbePciBar4BootFb (
+  IN  EFI_HANDLE            ParentBusController,
+  OUT EFI_PHYSICAL_ADDRESS  *FbBase,
+  OUT UINT64                *FbSize
+  )
+{
+  EFI_STATUS                         Status;
+  FDT_CLIENT_PROTOCOL                *FdtClient;
+  INT32                              ChosenNode;
+  CONST VOID                         *Prop;
+  UINT32                             PropSize;
+  UINT64                             FdtFbBase;
+  UINT64                             FdtFbSize;
+  EFI_PCI_IO_PROTOCOL                *PciIo;
+  VOID                               *Resources;
+  EFI_ACPI_ADDRESS_SPACE_DESCRIPTOR  *Desc;
+  EFI_GCD_MEMORY_SPACE_DESCRIPTOR    GcdDesc;
+
+  *FbBase = 0;
+  *FbSize = 0;
+
+  Status = gBS->LocateProtocol (&gFdtClientProtocolGuid, NULL, (VOID **)&FdtClient);
+  if (EFI_ERROR (Status)) {
+    return;
+  }
+
+  Status = FdtClient->GetOrInsertChosenNode (FdtClient, &ChosenNode);
+  if (EFI_ERROR (Status)) {
+    return;
+  }
+
+  Status = FdtClient->GetNodeProperty (
+                        FdtClient,
+                        ChosenNode,
+                        "droidvm,gpu-boot-fb",
+                        &Prop,
+                        &PropSize
+                        );
+  if (EFI_ERROR (Status) || (PropSize < 2 * sizeof (UINT64))) {
+    return;
+  }
+
+  FdtFbBase = SwapBytes64 (((CONST UINT64 *)Prop)[0]);
+  FdtFbSize = SwapBytes64 (((CONST UINT64 *)Prop)[1]);
+  if ((FdtFbBase == 0) || (FdtFbSize == 0)) {
+    return;
+  }
+
+  Status = gBS->OpenProtocol (
+                  ParentBusController,
+                  &gEfiPciIoProtocolGuid,
+                  (VOID **)&PciIo,
+                  NULL,
+                  NULL,
+                  EFI_OPEN_PROTOCOL_GET_PROTOCOL
+                  );
+  if (EFI_ERROR (Status) || (PciIo == NULL)) {
+    return;
+  }
+
+  Resources = NULL;
+  Status    = PciIo->GetBarAttributes (PciIo, 4, NULL, &Resources);
+  if (EFI_ERROR (Status) || (Resources == NULL)) {
+    return;
+  }
+
+  Desc = (EFI_ACPI_ADDRESS_SPACE_DESCRIPTOR *)Resources;
+  if ((Desc->Desc == ACPI_ADDRESS_SPACE_DESCRIPTOR) &&
+      (Desc->ResType == ACPI_ADDRESS_SPACE_TYPE_MEM) &&
+      (Desc->AddrRangeMin == FdtFbBase) &&
+      (Desc->AddrLen >= FdtFbSize))
+  {
+    Status = gDS->GetMemorySpaceDescriptor (FdtFbBase, &GcdDesc);
+    if (!EFI_ERROR (Status)) {
+      if ((GcdDesc.Capabilities & EFI_MEMORY_WC) == 0) {
+        gDS->SetMemorySpaceCapabilities (
+               FdtFbBase,
+               FdtFbSize,
+               GcdDesc.Capabilities | EFI_MEMORY_WC
+               );
+      }
+
+      gDS->SetMemorySpaceAttributes (FdtFbBase, FdtFbSize, EFI_MEMORY_WC);
+    }
+
+    *FbBase = FdtFbBase;
+    *FbSize = FdtFbSize;
+    DEBUG ((
+      DEBUG_INFO,
+      "GunyahVirtioGpu: using PCI BAR4 linear boot FB [0x%Lx+0x%Lx)\n",
+      FdtFbBase,
+      FdtFbSize
+      ));
+  } else {
+    DEBUG ((
+      DEBUG_WARN,
+      "GunyahVirtioGpu: BAR4 [0x%Lx+0x%Lx) != FDT gpu-boot-fb [0x%Lx+0x%Lx), falling back to RAM\n",
+      Desc->AddrRangeMin,
+      Desc->AddrLen,
+      FdtFbBase,
+      FdtFbSize
+      ));
+  }
+
+  FreePool (Resources);
+}
+
+STATIC
 EFI_STATUS
 InitVgpuGop (
   IN OUT VGPU_DEV                  *ParentBus,
@@ -339,6 +452,11 @@ InitVgpuGop (
 
   VgpuGop->Signature = VGPU_GOP_SIG;
   VgpuGop->ParentBus = ParentBus;
+  ProbePciBar4BootFb (
+    ParentBusController,
+    &VgpuGop->PciBarFbBase,
+    &VgpuGop->PciBarFbSize
+    );
 
   //
   // Format a human-readable controller name for VGPU_GOP, and stash it for

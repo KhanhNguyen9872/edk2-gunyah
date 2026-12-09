@@ -179,6 +179,16 @@ struct VGPU_GOP_STRUCT {
   // Windows winload.efi) to the host VirtIo GPU scanout during Boot Services.
   //
   EFI_EVENT                               FlushTimer;
+
+  //
+  // Optional Gunyah-shared PCI BAR4 linear boot framebuffer (verified against
+  // /chosen/droidvm,gpu-boot-fb). When present, GOP FrameBufferBase points
+  // directly into PCI BAR4 so Windows dxgkrnl transfers POST display ownership
+  // to the WDDM driver and removes BasicDisplay ("Wired Display").
+  //
+  EFI_PHYSICAL_ADDRESS                    PciBarFbBase;
+  UINT64                                  PciBarFbSize;
+  BOOLEAN                                 BackingStoreIsPciBar;
 };
 
 //

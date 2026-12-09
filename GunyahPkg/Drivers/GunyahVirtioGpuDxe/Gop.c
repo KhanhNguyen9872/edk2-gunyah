@@ -113,17 +113,21 @@ ReleaseGopResources (
   }
 
   //
-  // Unmap and release backing pages.
+  // Unmap and release backing pages (skip when backed directly by PCI BAR4).
   //
-  VirtioGpuUnmapAndFreeBackingStore (
-    VgpuGop->ParentBus,      // VgpuDev
-    VgpuGop->NumberOfPages,  // NumberOfPages
-    VgpuGop->BackingStore,   // HostAddress
-    VgpuGop->BackingStoreMap // Mapping
-    );
-  VgpuGop->BackingStore    = NULL;
-  VgpuGop->NumberOfPages   = 0;
-  VgpuGop->BackingStoreMap = NULL;
+  if (!VgpuGop->BackingStoreIsPciBar) {
+    VirtioGpuUnmapAndFreeBackingStore (
+      VgpuGop->ParentBus,      // VgpuDev
+      VgpuGop->NumberOfPages,  // NumberOfPages
+      VgpuGop->BackingStore,   // HostAddress
+      VgpuGop->BackingStoreMap // Mapping
+      );
+  }
+
+  VgpuGop->BackingStore         = NULL;
+  VgpuGop->NumberOfPages        = 0;
+  VgpuGop->BackingStoreMap      = NULL;
+  VgpuGop->BackingStoreIsPciBar = FALSE;
 
   //
   // Destroy the currently used 2D host resource.
@@ -372,7 +376,9 @@ GopSetMode (
   EFI_STATUS  Status;
   EFI_STATUS  Status2;
   EFI_TPL     OldTpl;
+  BOOLEAN     NewBackingStoreIsPciBar;
 
+  NewBackingStoreIsPciBar = FALSE;
   OldTpl = gBS->RaiseTPL (TPL_CALLBACK);
 
   if (!This->Mode) {
@@ -425,19 +431,40 @@ GopSetMode (
   }
 
   //
-  // Allocate, zero and map guest backing store, for bus master common buffer
-  // operation.
+  // Prefer the Gunyah-shared PCI BAR4 linear boot framebuffer when available
+  // so GOP FrameBufferBase lives inside virtio-gpu's PCI BAR resources.
   //
   NewNumberOfBytes = GopModeInfo->HorizontalResolution *
                      GopModeInfo->VerticalResolution * sizeof (UINT32);
   NewNumberOfPages = EFI_SIZE_TO_PAGES (NewNumberOfBytes);
-  Status           = VirtioGpuAllocateZeroAndMapBackingStore (
-                       VgpuGop->ParentBus,            // VgpuDev
-                       NewNumberOfPages,              // NumberOfPages
-                       &NewBackingStore,              // HostAddress
-                       &NewBackingStoreDeviceAddress, // DeviceAddress
-                       &NewBackingStoreMap            // Mapping
-                       );
+  if ((VgpuGop->PciBarFbBase != 0) &&
+      (EFI_PAGES_TO_SIZE (NewNumberOfPages) <= VgpuGop->PciBarFbSize))
+  {
+    volatile UINT32  *FbPtr;
+    UINTN            PixelCount;
+    UINTN            Idx;
+
+    NewBackingStore              = (VOID *)(UINTN)VgpuGop->PciBarFbBase;
+    NewBackingStoreDeviceAddress = VgpuGop->PciBarFbBase;
+    NewBackingStoreMap           = NULL;
+    NewBackingStoreIsPciBar      = TRUE;
+    FbPtr                        = (volatile UINT32 *)NewBackingStore;
+    PixelCount                   = NewNumberOfBytes / sizeof (UINT32);
+    for (Idx = 0; Idx < PixelCount; ++Idx) {
+      FbPtr[Idx] = 0;
+    }
+
+    Status = EFI_SUCCESS;
+  } else {
+    Status = VirtioGpuAllocateZeroAndMapBackingStore (
+               VgpuGop->ParentBus,            // VgpuDev
+               NewNumberOfPages,              // NumberOfPages
+               &NewBackingStore,              // HostAddress
+               &NewBackingStoreDeviceAddress, // DeviceAddress
+               &NewBackingStoreMap            // Mapping
+               );
+  }
+
   if (EFI_ERROR (Status)) {
     goto DestroyHostResource;
   }
@@ -523,10 +550,11 @@ GopSetMode (
   ASSERT (VgpuGop->ResourceId == 0);
   ASSERT (VgpuGop->BackingStore == NULL);
 
-  VgpuGop->ResourceId      = NewResourceId;
-  VgpuGop->BackingStore    = NewBackingStore;
-  VgpuGop->NumberOfPages   = NewNumberOfPages;
-  VgpuGop->BackingStoreMap = NewBackingStoreMap;
+  VgpuGop->ResourceId           = NewResourceId;
+  VgpuGop->BackingStore         = NewBackingStore;
+  VgpuGop->NumberOfPages        = NewNumberOfPages;
+  VgpuGop->BackingStoreMap      = NewBackingStoreMap;
+  VgpuGop->BackingStoreIsPciBar = NewBackingStoreIsPciBar;
 
   //
   // Populate Mode and ModeInfo (mutable fields only).
@@ -547,12 +575,14 @@ DetachBackingStore:
   }
 
 UnmapAndFreeBackingStore:
-  VirtioGpuUnmapAndFreeBackingStore (
-    VgpuGop->ParentBus, // VgpuDev
-    NewNumberOfPages,   // NumberOfPages
-    NewBackingStore,    // HostAddress
-    NewBackingStoreMap  // Mapping
-    );
+  if (!NewBackingStoreIsPciBar) {
+    VirtioGpuUnmapAndFreeBackingStore (
+      VgpuGop->ParentBus, // VgpuDev
+      NewNumberOfPages,   // NumberOfPages
+      NewBackingStore,    // HostAddress
+      NewBackingStoreMap  // Mapping
+      );
+  }
 
 DestroyHostResource:
   Status2 = VirtioGpuResourceUnref (VgpuGop->ParentBus, NewResourceId);
