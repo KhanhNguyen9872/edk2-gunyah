@@ -9,6 +9,7 @@
 
 **/
 
+#include <PiDxe.h>
 #include <IndustryStandard/Acpi.h>
 #include <Library/BaseLib.h>
 #include <Library/DevicePathLib.h>
