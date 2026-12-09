@@ -343,10 +343,14 @@ ProbePciBar4BootFb (
   EFI_ACPI_ADDRESS_SPACE_DESCRIPTOR  *Desc;
   EFI_GCD_MEMORY_SPACE_DESCRIPTOR    GcdDesc;
 
+  UINT8                              BarIdx;
+  BOOLEAN                            Matched;
+
   *FbBase  = 0;
   *FbSize  = 0;
   Prop     = NULL;
   PropSize = 0;
+  Matched  = FALSE;
 
   Status = gBS->LocateProtocol (&gFdtClientProtocolGuid, NULL, (VOID **)&FdtClient);
   if (EFI_ERROR (Status)) {
@@ -372,8 +376,8 @@ ProbePciBar4BootFb (
     return;
   }
 
-  FdtFbBase = SwapBytes64 (((CONST UINT64 *)Prop)[0]);
-  FdtFbSize = SwapBytes64 (((CONST UINT64 *)Prop)[1]);
+  FdtFbBase = SwapBytes64 (ReadUnaligned64 ((CONST UINT64 *)Prop));
+  FdtFbSize = SwapBytes64 (ReadUnaligned64 ((CONST UINT64 *)Prop + 1));
   if ((FdtFbBase == 0) || (FdtFbSize == 0)) {
     return;
   }
@@ -402,19 +406,51 @@ ProbePciBar4BootFb (
     return;
   }
 
-  Resources = NULL;
-  Status    = PciIo->GetBarAttributes (PciIo, 4, NULL, &Resources);
-  if (EFI_ERROR (Status) || (Resources == NULL)) {
-    DEBUG ((DEBUG_WARN, "GunyahVirtioGpu: GetBarAttributes(4) failed: %r\n", Status));
-    return;
+  //
+  // PciBusDxe indexes PciBar[] sequentially (64-bit BARs at offsets 0x10/0x18/0x20
+  // land at BarIndex 0/1/2 rather than 0/2/4), so scan all 6 BAR slots and match
+  // the memory BAR whose base and length cover the FDT gpu-boot-fb region.
+  //
+  for (BarIdx = 0; BarIdx < 6; ++BarIdx) {
+    Resources = NULL;
+    Status    = PciIo->GetBarAttributes (PciIo, BarIdx, NULL, &Resources);
+    if (EFI_ERROR (Status) || (Resources == NULL)) {
+      continue;
+    }
+
+    Desc = (EFI_ACPI_ADDRESS_SPACE_DESCRIPTOR *)Resources;
+    if ((Desc->Desc == ACPI_ADDRESS_SPACE_DESCRIPTOR) &&
+        (Desc->ResType == ACPI_ADDRESS_SPACE_TYPE_MEM) &&
+        (Desc->AddrRangeMin == FdtFbBase) &&
+        (Desc->AddrLen >= FdtFbSize))
+    {
+      Matched = TRUE;
+      FreePool (Resources);
+      break;
+    }
+
+    FreePool (Resources);
   }
 
-  Desc = (EFI_ACPI_ADDRESS_SPACE_DESCRIPTOR *)Resources;
-  if ((Desc->Desc == ACPI_ADDRESS_SPACE_DESCRIPTOR) &&
-      (Desc->ResType == ACPI_ADDRESS_SPACE_TYPE_MEM) &&
-      (Desc->AddrRangeMin == FdtFbBase) &&
-      (Desc->AddrLen >= FdtFbSize))
-  {
+  //
+  // Fallback: verify raw 64-bit PCI BAR4 (config offsets 0x20/0x24) directly.
+  //
+  if (!Matched) {
+    UINT32  Bar4Raw[2];
+    UINT64  Bar4Addr;
+
+    Bar4Raw[0] = 0;
+    Bar4Raw[1] = 0;
+    Status     = PciIo->Pci.Read (PciIo, EfiPciIoWidthUint32, 0x20, 2, Bar4Raw);
+    if (!EFI_ERROR (Status) && ((Bar4Raw[0] & 0x01) == 0) && ((Bar4Raw[0] & 0x06) == 0x04)) {
+      Bar4Addr = ((UINT64)Bar4Raw[1] << 32) | (UINT64)(Bar4Raw[0] & ~0xFULL);
+      if (Bar4Addr == FdtFbBase) {
+        Matched = TRUE;
+      }
+    }
+  }
+
+  if (Matched) {
     Status = gDS->GetMemorySpaceDescriptor (FdtFbBase, &GcdDesc);
     if (!EFI_ERROR (Status)) {
       if ((GcdDesc.Capabilities & EFI_MEMORY_WC) == 0) {
@@ -445,17 +481,11 @@ ProbePciBar4BootFb (
   } else {
     DEBUG ((
       DEBUG_WARN,
-      "GunyahVirtioGpu: BAR4 [0x%Lx+0x%Lx) (desc=0x%x type=%u) != FDT gpu-boot-fb [0x%Lx+0x%Lx), falling back to RAM\n",
-      Desc->AddrRangeMin,
-      Desc->AddrLen,
-      Desc->Desc,
-      Desc->ResType,
+      "GunyahVirtioGpu: no PCI BAR matched FDT gpu-boot-fb [0x%Lx+0x%Lx), falling back to RAM\n",
       FdtFbBase,
       FdtFbSize
       ));
   }
-
-  FreePool (Resources);
 }
 
 STATIC
