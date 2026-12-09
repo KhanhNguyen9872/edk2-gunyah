@@ -369,3 +369,4 @@
   GunyahPkg/Drivers/GunyahBatteryAcpiDxe/GunyahBatteryAcpiDxe.inf
   GunyahPkg/Drivers/GunyahTpm2AcpiDxe/GunyahTpm2AcpiDxe.inf
   GunyahPkg/Drivers/GunyahPpttAcpiDxe/GunyahPpttAcpiDxe.inf
+  GunyahPkg/Drivers/GunyahCppcAcpiDxe/GunyahCppcAcpiDxe.inf

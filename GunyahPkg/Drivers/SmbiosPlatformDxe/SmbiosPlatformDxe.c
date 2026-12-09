@@ -26,6 +26,7 @@
 #include <Library/DebugLib.h>
 #include <Library/FdtLib.h>
 #include <Library/HobLib.h>
+#include <Library/IoLib.h>
 #include <Library/MemoryAllocationLib.h>
 #include <Library/PrintLib.h>
 #include <Library/UefiBootServicesTableLib.h>
@@ -729,6 +730,49 @@ GetMaxCpuFreqMHzFromFdt (
     Status = FdtClient->FindNextCompatibleNode (FdtClient, "operating-points-v2", Node, &Node);
   }
 
+  // Probe crosvm --virt-cpufreq-upstream ("qemu,virtual-cpufreq") MMIO for real
+  // per-core physical cpuinfo_max_freq (kHz) when FDT CPU nodes omit clock-frequency.
+  if (MaxHz == 0) {
+    INT32  VcfNode = FdtPathOffset (Fdt, "/cpufreq");
+    if (VcfNode >= 0) {
+      CONST CHAR8  *Compat = FdtGetProp (Fdt, VcfNode, "compatible", &Len);
+      if ((Compat != NULL) && (AsciiStrStr (Compat, "qemu,virtual-cpufreq") != NULL)) {
+        CONST UINT64  *Reg = FdtGetProp (Fdt, VcfNode, "reg", &Len);
+        if ((Reg != NULL) && (Len >= 16)) {
+          UINT64  Base = Fdt64ToCpu (Reg[0]);
+          UINT64  Size = Fdt64ToCpu (Reg[1]);
+          UINT32  NumCpus = (UINT32)(Size / 0x1000ULL);
+          UINT32  Idx;
+          if (NumCpus > 64) {
+            NumCpus = 64;
+          }
+          for (Idx = 0; Idx < NumCpus; Idx++) {
+            UINTN   CpuBase = (UINTN)(Base + (UINT64)Idx * 0x1000ULL);
+            UINT32  KHz     = MmioRead32 (CpuBase + 0x34); // VCPUFREQ_PCPU_FMAX
+            if (KHz == 0) {
+              UINT32  TblLen = MmioRead32 (CpuBase + 0x08); // VCPUFREQ_FREQTBL_LEN
+              UINT32  Entry;
+              if (TblLen > 64) {
+                TblLen = 64;
+              }
+              for (Entry = 0; Entry < TblLen; Entry++) {
+                UINT32  FreqKHz;
+                MmioWrite32 (CpuBase + 0x0C, Entry);
+                FreqKHz = MmioRead32 (CpuBase + 0x10);
+                if (FreqKHz > KHz) {
+                  KHz = FreqKHz;
+                }
+              }
+            }
+            if (((UINT64)KHz * 1000ULL) > MaxHz) {
+              MaxHz = (UINT64)KHz * 1000ULL;
+            }
+          }
+        }
+      }
+    }
+  }
+
   if (MaxHz == 0) {
     return 0;
   }
@@ -858,7 +902,7 @@ LogCpuInfo(
   PmuMHz    = EstimateCpuFrequencyMHz ();
   FdtMaxMHz = GetMaxCpuFreqMHzFromFdt (FdtClient);
   MaxMHz    = (FdtMaxMHz > PmuMHz) ? FdtMaxMHz : PmuMHz;
-  CurMHz    = (PmuMHz != 0) ? PmuMHz : FdtMaxMHz;
+  CurMHz    = (FdtMaxMHz != 0) ? FdtMaxMHz : PmuMHz;
   if (MaxMHz != 0) {
     mProcessorInfoType4.MaxSpeed     = (UINT16)MaxMHz;
     mProcessorInfoType4.CurrentSpeed = (UINT16)((CurMHz != 0) ? CurMHz : MaxMHz);
