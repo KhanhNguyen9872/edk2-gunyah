@@ -41,7 +41,6 @@
   DebugLib
   FdtLib
   HobLib
-  IoLib
   PrintLib
 
 [Guids]

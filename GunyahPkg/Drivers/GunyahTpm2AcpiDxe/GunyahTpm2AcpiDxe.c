@@ -4,17 +4,18 @@
   When crosvm exposes a `tcg,tpm-crb` device tree node, this driver publishes:
     - If `crb-shared-buf` is present (Gunyah pseudo-unprotected shared RAM):
         * ACPI `TPM2` table (Start Method 8 = CRB with ACPI Start, Control Area = SharedBase + 0x40),
-        * ACPI SSDT defining `\_SB_.TPM0` (`_HID = "MSFT0101"`, `_CRS` = SharedBase/4 KiB,
-          and `_DSM` Start Function ringing the 32-bit MMIO doorbell at `0x8000`).
+        * ACPI SSDT defining `\_SB_.TPM0` (`_HID = "MSFT0101"`, `_CRS` = SharedBase/SharedSize,
+          and `_DSM` Start Function ringing the 32-bit MMIO doorbell at FDT `reg` base).
     - Otherwise (classic MMIO CRB):
         * ACPI `TPM2` table (Start Method 7 = CRB, Control Area = RegBase + 0x40),
-        * ACPI SSDT defining `\_SB_.TPM0` (`_HID = "MSFT0101"`, `_CRS` = RegBase/4 KiB).
+        * ACPI SSDT defining `\_SB_.TPM0` (`_HID = "MSFT0101"`, `_CRS` = RegBase/RegSize).
 
   SPDX-License-Identifier: BSD-2-Clause-Patent
 **/
 
 #include <PiDxe.h>
 #include <IndustryStandard/Acpi.h>
+#include <Library/AmlLib/AmlLib.h>
 #include <Library/BaseLib.h>
 #include <Library/BaseMemoryLib.h>
 #include <Library/DebugLib.h>
@@ -42,37 +43,66 @@ typedef struct {
 
 extern CHAR8  tpm2ssdttemplate_aml_code[];
 
-// Exact 12-byte ACPI Memory32Fixed(ReadWrite, 0x5A5A5000, 0x00001000) descriptor in Tpm2SsdtTemplate.asl
-STATIC CONST UINT8  mMem32Sentinel[12] = {
-  0x86, 0x09, 0x00, 0x01,
-  0x00, 0x50, 0x5A, 0x5A,
-  0x00, 0x10, 0x00, 0x00
-};
-
 STATIC
 EFI_STATUS
-PatchMem32DescriptorInPlace (
-  IN OUT UINT8   *AmlBuf,
-  IN     UINT32  AmlLen,
-  IN     UINT32  BaseAddr,
-  IN     UINT32  Length
+BuildTpm2Ssdt (
+  IN  UINT32                        CrsBase,
+  IN  UINT32                        CrsSize,
+  IN  UINT64                        DoorbellBase,
+  OUT EFI_ACPI_DESCRIPTION_HEADER   **OutTable
   )
 {
-  UINT32  Idx;
+  EFI_STATUS              Status;
+  AML_ROOT_NODE_HANDLE    RootNode;
+  AML_OBJECT_NODE_HANDLE  Tpm0Node;
+  AML_OBJECT_NODE_HANDLE  DbasNode;
+  AML_OBJECT_NODE_HANDLE  CrsNode;
 
-  if (AmlLen < sizeof (mMem32Sentinel)) {
-    return EFI_INVALID_PARAMETER;
+  RootNode = NULL;
+  Status = AmlParseDefinitionBlock (
+             (CONST EFI_ACPI_DESCRIPTION_HEADER *)tpm2ssdttemplate_aml_code,
+             &RootNode
+             );
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR, "GunyahTpm2: AmlParseDefinitionBlock failed: %r\n", Status));
+    return Status;
   }
 
-  for (Idx = 0; Idx <= AmlLen - sizeof (mMem32Sentinel); Idx++) {
-    if (CompareMem (AmlBuf + Idx, mMem32Sentinel, sizeof (mMem32Sentinel)) == 0) {
-      CopyMem (AmlBuf + Idx + 4, &BaseAddr, sizeof (UINT32));
-      CopyMem (AmlBuf + Idx + 8, &Length, sizeof (UINT32));
-      return EFI_SUCCESS;
-    }
+  Status = AmlFindNode (RootNode, "\\_SB_.TPM0", &Tpm0Node);
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR, "GunyahTpm2: \\_SB_.TPM0 not found in template: %r\n", Status));
+    goto Cleanup;
   }
 
-  return EFI_NOT_FOUND;
+  Status = AmlFindNode (RootNode, "\\_SB_.TPM0.DBAS", &DbasNode);
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR, "GunyahTpm2: \\_SB_.TPM0.DBAS not found in template: %r\n", Status));
+    goto Cleanup;
+  }
+
+  Status = AmlNameOpUpdateInteger (DbasNode, DoorbellBase);
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR, "GunyahTpm2: failed to patch DBAS=0x%lx: %r\n", DoorbellBase, Status));
+    goto Cleanup;
+  }
+
+  Status = AmlCodeGenNameResourceTemplate ("_CRS", Tpm0Node, &CrsNode);
+  if (EFI_ERROR (Status)) {
+    goto Cleanup;
+  }
+
+  Status = AmlCodeGenRdMemory32Fixed (TRUE, CrsBase, CrsSize, CrsNode, NULL);
+  if (EFI_ERROR (Status)) {
+    goto Cleanup;
+  }
+
+  Status = AmlSerializeDefinitionBlock (RootNode, OutTable);
+
+Cleanup:
+  if (RootNode != NULL) {
+    AmlDeleteTree (RootNode);
+  }
+  return Status;
 }
 
 STATIC
@@ -85,9 +115,9 @@ InstallTpm2Acpi (
   FDT_CLIENT_PROTOCOL          *FdtClient;
   EFI_ACPI_TABLE_PROTOCOL      *AcpiTableProtocol;
   INT32                        Node;
-  CONST UINT64                 *Reg;
+  CONST UINT8                  *RegBytes;
   UINT32                       RegSize;
-  CONST UINT64                 *SharedProp;
+  CONST UINT8                  *SharedBytes;
   UINT32                       SharedPropSize;
   UINT64                       DoorbellBase;
   UINT64                       DoorbellSize;
@@ -95,8 +125,7 @@ InstallTpm2Acpi (
   UINT64                       CrsSize;
   UINT32                       StartMethod;
   GUNYAH_TPM2_ACPI_TABLE       Tpm2Table;
-  CONST EFI_ACPI_DESCRIPTION_HEADER  *TemplateHdr;
-  EFI_ACPI_DESCRIPTION_HEADER  *SsdtCopy;
+  EFI_ACPI_DESCRIPTION_HEADER  *SsdtTable;
   UINTN                        TableKey;
 
   Status = gBS->LocateProtocol (&gFdtClientProtocolGuid, NULL, (VOID **)&FdtClient);
@@ -109,14 +138,14 @@ InstallTpm2Acpi (
     return EFI_NOT_FOUND;
   }
 
-  Status = FdtClient->GetNodeProperty (FdtClient, Node, "reg", (CONST VOID **)&Reg, &RegSize);
+  Status = FdtClient->GetNodeProperty (FdtClient, Node, "reg", (CONST VOID **)&RegBytes, &RegSize);
   if (EFI_ERROR (Status) || (RegSize < 2 * sizeof (UINT64))) {
     DEBUG ((DEBUG_ERROR, "GunyahTpm2: invalid reg property (%r, len=%u)\n", Status, RegSize));
     return EFI_PROTOCOL_ERROR;
   }
 
-  DoorbellBase = SwapBytes64 (Reg[0]);
-  DoorbellSize = SwapBytes64 (Reg[1]);
+  DoorbellBase = SwapBytes64 (ReadUnaligned64 ((CONST UINT64 *)RegBytes));
+  DoorbellSize = SwapBytes64 (ReadUnaligned64 ((CONST UINT64 *)(RegBytes + sizeof (UINT64))));
   if ((DoorbellSize < 0x1000) || (DoorbellBase > MAX_UINT32) || (DoorbellBase + DoorbellSize > SIZE_4GB)) {
     return EFI_PROTOCOL_ERROR;
   }
@@ -130,15 +159,15 @@ InstallTpm2Acpi (
                         FdtClient,
                         Node,
                         "crb-shared-buf",
-                        (CONST VOID **)&SharedProp,
+                        (CONST VOID **)&SharedBytes,
                         &SharedPropSize
                         );
   if (!EFI_ERROR (Status) && (SharedPropSize >= 2 * sizeof (UINT64))) {
     UINT64  SharedBase;
     UINT64  SharedSize;
 
-    SharedBase = SwapBytes64 (SharedProp[0]);
-    SharedSize = SwapBytes64 (SharedProp[1]);
+    SharedBase = SwapBytes64 (ReadUnaligned64 ((CONST UINT64 *)SharedBytes));
+    SharedSize = SwapBytes64 (ReadUnaligned64 ((CONST UINT64 *)(SharedBytes + sizeof (UINT64))));
     if ((SharedSize >= 0x1000) && (SharedBase <= MAX_UINT32) && (SharedBase + SharedSize <= SIZE_4GB)) {
       CrsBase     = SharedBase;
       CrsSize     = SharedSize;
@@ -188,35 +217,21 @@ InstallTpm2Acpi (
     return Status;
   }
 
-  // 2) Copy compiled SSDT template, patch Memory32Fixed base/length in place, and install.
-  TemplateHdr = (CONST EFI_ACPI_DESCRIPTION_HEADER *)tpm2ssdttemplate_aml_code;
-  SsdtCopy    = AllocateCopyPool (TemplateHdr->Length, TemplateHdr);
-  if (SsdtCopy == NULL) {
-    return EFI_OUT_OF_RESOURCES;
-  }
-
-  Status = PatchMem32DescriptorInPlace (
-             (UINT8 *)SsdtCopy,
-             SsdtCopy->Length,
-             (UINT32)CrsBase,
-             (UINT32)CrsSize
-             );
-  if (EFI_ERROR (Status)) {
-    DEBUG ((DEBUG_ERROR, "GunyahTpm2: Memory32Fixed sentinel not found in SSDT template\n"));
-    FreePool (SsdtCopy);
+  // 2) Build SSDT via AmlLib with FDT-sourced _CRS and DoorbellBase, then install.
+  SsdtTable = NULL;
+  Status = BuildTpm2Ssdt ((UINT32)CrsBase, (UINT32)CrsSize, DoorbellBase, &SsdtTable);
+  if (EFI_ERROR (Status) || (SsdtTable == NULL)) {
+    DEBUG ((DEBUG_ERROR, "GunyahTpm2: BuildTpm2Ssdt failed: %r\n", Status));
     return Status;
   }
 
-  SsdtCopy->Checksum = 0;
-  SsdtCopy->Checksum = CalculateCheckSum8 ((UINT8 *)SsdtCopy, SsdtCopy->Length);
-
   Status = AcpiTableProtocol->InstallAcpiTable (
                                 AcpiTableProtocol,
-                                SsdtCopy,
-                                SsdtCopy->Length,
+                                SsdtTable,
+                                SsdtTable->Length,
                                 &TableKey
                                 );
-  FreePool (SsdtCopy);
+  FreePool (SsdtTable);
   if (EFI_ERROR (Status)) {
     DEBUG ((DEBUG_ERROR, "GunyahTpm2: InstallAcpiTable(SSDT) failed: %r\n", Status));
     return Status;

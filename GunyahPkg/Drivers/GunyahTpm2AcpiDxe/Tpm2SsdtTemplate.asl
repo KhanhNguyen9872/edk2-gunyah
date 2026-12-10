@@ -2,11 +2,11 @@
   ACPI SSDT template exposing TPM 2.0 CRB device (MSFT0101) to Windows-on-ARM.
 
   Supports both Start Method 7 (direct MMIO CRB) and Start Method 8 (CRB in
-  Gunyah-shared RAM with ACPI _DSM doorbell at 0x8000 to avoid ARM64 ISV=0
-  LDP/LDAPR Stage-2 faults in Windows tpm.sys).
+  Gunyah-shared RAM with ACPI _DSM doorbell to avoid ARM64 ISV=0 LDP/LDAPR
+  Stage-2 faults in Windows tpm.sys).
 
-  TPM0._CRS Memory32Fixed base/length sentinel (0x5A5A5000 / 0x00001000) is
-  patched in-place by GunyahTpm2AcpiDxe from the FDT `tcg,tpm-crb` node.
+  At boot, GunyahTpm2AcpiDxe uses AmlLib to update DBAS to the FDT `reg`
+  doorbell address and to attach `_CRS` (Memory32Fixed) from FDT `tcg,tpm-crb`.
 
   SPDX-License-Identifier: BSD-2-Clause-Patent
 **/
@@ -21,17 +21,16 @@ DefinitionBlock ("Tpm2SsdtTemplate.aml", "SSDT", 2, "DROIDV", "DVM-TPM2", 0x0000
       Name (_STR, Unicode ("TPM 2.0 Device"))
       Name (_UID, 1)
 
+      // Patched at runtime by GunyahTpm2AcpiDxe via AmlNameOpUpdateInteger()
+      // from the FDT `tcg,tpm-crb` `reg` property.
+      Name (DBAS, 0x00000000)
+
       Method (_STA, 0, NotSerialized)
       {
         Return (0x0F)
       }
 
-      Name (_CRS, ResourceTemplate ()
-      {
-        Memory32Fixed (ReadWrite, 0x5A5A5000, 0x00001000)
-      })
-
-      OperationRegion (TPMD, SystemMemory, 0x00008000, 0x00000004)
+      OperationRegion (TPMD, SystemMemory, DBAS, 0x00000004)
       Field (TPMD, DWordAcc, NoLock, Preserve)
       {
         TRIG, 32
